@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <tree_sitter/api.h>
 
 const TSLanguage *TS_LANG(void);
@@ -61,6 +62,50 @@ static bool point_eq(TSPoint a, TSPoint b) { return a.row == b.row && a.column =
 static bool point_le(TSPoint a, TSPoint b) { return a.row < b.row || (a.row == b.row && a.column <= b.column); }
 
 static bool point_lt(TSPoint a, TSPoint b) { return a.row < b.row || (a.row == b.row && a.column < b.column); }
+
+// 64-bit FNV-1a
+static uint64_t hash_bytes(const uint8_t *data, size_t len) {
+    uint64_t h = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < len; i++) {
+        h ^= data[i];
+        h *= UINT64_C(1099511628211);
+    }
+    return h;
+}
+
+static uint64_t next_u64(uint64_t *state) {
+    uint64_t z = (*state += UINT64_C(0x9e3779b97f4a7c15));
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return z ^ (z >> 31);
+}
+
+static TSPoint point_advance(TSPoint point, const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        if (data[i] == '\n') {
+            point.row++;
+            point.column = 0;
+        } else {
+            point.column++;
+        }
+    }
+    return point;
+}
+
+static void validate_changed_ranges(const TSTree *old_tree, const TSTree *new_tree, size_t new_len) {
+    uint32_t count = 0;
+    TSRange *ranges = ts_tree_get_changed_ranges(old_tree, new_tree, &count);
+    if (count > 0) assert(ranges != NULL);
+    for (uint32_t i = 0; i < count; i++) {
+        assert(ranges[i].start_byte <= ranges[i].end_byte && ranges[i].end_byte <= new_len);
+        assert(point_le(ranges[i].start_point, ranges[i].end_point));
+        if (i > 0) {
+            assert(ranges[i - 1].end_byte <= ranges[i].start_byte);
+            assert(point_le(ranges[i - 1].end_point, ranges[i].start_point));
+        }
+    }
+    free(ranges);
+}
 
 static void check_byte_lookup(TSNode root, uint32_t byte) {
     TSNode node = ts_node_descendant_for_byte_range(root, byte, byte);
@@ -195,6 +240,70 @@ static void validate_tree(const TSTree *tree, size_t len) {
     check_byte_lookup(root, root_end);
 }
 
+static void fuzz_incremental_edit(TSParser *parser, TSTree *tree, const uint8_t *data, size_t len) {
+    if (len == 0) {
+        return;
+    }
+
+    uint64_t rng = hash_bytes(data, len);
+    unsigned mode = (unsigned)(next_u64(&rng) % 3); // 0 = delete, 1 = insert, 2 = replace
+
+    size_t start = 0;
+    size_t old_len = 0;
+    size_t ins_start = 0;
+    size_t ins_len = 0;
+
+    if (mode == 0) {
+        // Delete a non-empty slice [start, start + old_len).
+        start = (size_t)(next_u64(&rng) % len);
+        old_len = 1 + (size_t)(next_u64(&rng) % (len - start));
+    } else if (mode == 1) {
+        // Insert a non-empty slice copied from data at start (0..len inclusive).
+        start = (size_t)(next_u64(&rng) % (len + 1));
+        ins_start = (size_t)(next_u64(&rng) % len);
+        ins_len = 1 + (size_t)(next_u64(&rng) % (len - ins_start));
+        if (ins_len > UINT32_MAX - len) ins_len = UINT32_MAX - len;
+    } else {
+        // Replace a non-empty slice [start, start + old_len) with a slice from data.
+        start = (size_t)(next_u64(&rng) % len);
+        old_len = 1 + (size_t)(next_u64(&rng) % (len - start));
+        ins_start = (size_t)(next_u64(&rng) % len);
+        ins_len = 1 + (size_t)(next_u64(&rng) % (len - ins_start));
+        if (ins_len > UINT32_MAX - (len - old_len)) ins_len = UINT32_MAX - (len - old_len);
+    }
+
+    size_t tail_len = len - (start + old_len);
+    size_t new_len = start + ins_len + tail_len;
+    uint8_t *edited = malloc(new_len ? new_len : 1);
+    assert(edited != NULL);
+    if (start > 0) memcpy(edited, data, start);
+    if (ins_len > 0) memcpy(edited + start, data + ins_start, ins_len);
+    if (tail_len > 0) memcpy(edited + start + ins_len, data + start + old_len, tail_len);
+
+    TSPoint start_point = point_advance((TSPoint){0, 0}, data, start);
+    TSPoint old_end_point = point_advance(start_point, data + start, old_len);
+    TSPoint new_end_point = point_advance(start_point, data + ins_start, ins_len);
+
+    TSInputEdit edit = {
+        .start_byte = (uint32_t)start,
+        .old_end_byte = (uint32_t)(start + old_len),
+        .new_end_byte = (uint32_t)(start + ins_len),
+        .start_point = start_point,
+        .old_end_point = old_end_point,
+        .new_end_point = new_end_point,
+    };
+
+    ts_tree_edit(tree, &edit);
+    TSTree *new_tree = ts_parser_parse_string(parser, tree, (const char *)edited, (uint32_t)new_len);
+    assert(new_tree != NULL);
+
+    validate_tree(new_tree, new_len);
+    validate_changed_ranges(tree, new_tree, new_len);
+
+    ts_tree_delete(new_tree);
+    free(edited);
+}
+
 int LLVMFuzzerTestOneInput(const uint8_t *data, const size_t len) {
     if (len > UINT32_MAX) return 0;
 
@@ -211,6 +320,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, const size_t len) {
     assert(tree != NULL);
 
     validate_tree(tree, len);
+    fuzz_incremental_edit(parser, tree, data, len);
 
     // Free all of the heap-allocated memory.
     ts_tree_delete(tree);
