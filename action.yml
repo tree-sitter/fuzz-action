@@ -35,11 +35,26 @@ runs:
       working-directory: ${{github.action_path}}
       shell: bash
       run: |-
+        artifact_name="fuzzer-artifacts"
+        if [[ -n $LANG_DIR ]]; then
+          sanitized="${LANG_DIR#./}"
+          sanitized="${sanitized//\//-}"
+          sanitized="${sanitized#-}"
+          sanitized="${sanitized%-}"
+          [[ -n $sanitized ]] && artifact_name+="-$sanitized"
+        fi
+        printf 'artifact-name=%s\n' "$artifact_name" >> "$GITHUB_OUTPUT"
         export LANG_DIR="$GITHUB_WORKSPACE${LANG_DIR:+/}$LANG_DIR"
         [[ -z $CORPUS_DIR ]] || export CORPUS_DIR="$GITHUB_WORKSPACE/$CORPUS_DIR"
+        lang_name="$(jq -r .name "$LANG_DIR/src/grammar.json")"
+        log_file="$(mktemp)"
+        trap 'rm -f "$log_file"' EXIT
         printf '::group::Running the fuzzer\n'
-        make LANG_NAME=$(jq -r .name $LANG_DIR/src/grammar.json) |& tee >(perl annotate.pl)
+        status=0
+        make "LANG_NAME=$lang_name" 2>&1 | tee "$log_file" || status=$?
         printf '::endgroup::\n'
+        perl annotate.pl < "$log_file"
+        exit "$status"
       env:
         TIMEOUT: ${{inputs.timeout}}
         MAX_TIME: ${{inputs.max-time}}
@@ -51,6 +66,7 @@ runs:
       if: failure() && steps.fuzz.outcome == 'failure'
       with:
         path: ${{github.action_path}}/artifacts/*
-        name: fuzzer-artifacts-${{inputs.directory}}
+        name: ${{steps.fuzz.outputs.artifact-name}}
         retention-days: 7
         overwrite: true
+        if-no-files-found: ignore
