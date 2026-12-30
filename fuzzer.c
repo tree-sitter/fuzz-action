@@ -19,6 +19,149 @@ const TSLanguage *TS_LANG(void);
 const TSLanguage *TS_LANG_UNMERGED(void);
 #endif
 
+#ifdef TS_LANG_UNMERGED
+#include "mergeable_mask.h"
+
+#define TS_SERIALIZATION_BUFFER_SIZE 1024
+
+typedef bool (*TSScannerOracleRescanFn)(
+    void *ctx,
+    const bool *valid_symbols,
+    TSSymbol *out_symbol,
+    uint32_t *out_start_byte,
+    uint32_t *out_end_byte,
+    char *out_state,
+    uint32_t *out_state_len
+);
+
+typedef void (*TSScannerOracleCheckFn)(
+    const TSLanguage *language,
+    const bool *valid_symbols,
+    bool orig_found,
+    TSSymbol orig_symbol,
+    uint32_t orig_start_byte,
+    uint32_t orig_end_byte,
+    const char *orig_state,
+    uint32_t orig_state_len,
+    TSScannerOracleRescanFn rescan,
+    void *ctx
+);
+
+extern void ts_set_scanner_oracle(TSScannerOracleCheckFn fn) __attribute__((weak));
+
+static bool oracle_result_eq(
+    bool f1, TSSymbol s1, uint32_t a1, uint32_t b1, const char *st1, uint32_t l1,
+    bool f2, TSSymbol s2, uint32_t a2, uint32_t b2, const char *st2, uint32_t l2
+) {
+    if (f1 != f2) return false;
+    if (!f1) return true;
+    return s1 == s2 && a1 == a2 && b1 == b2 && l1 == l2 && (l1 == 0 || memcmp(st1, st2, l1) == 0);
+}
+
+static const char *oracle_ext_name(uint32_t idx) {
+    return idx < EXTERNAL_TOKEN_COUNT ? EXTERNAL_TOKEN_NAMES[idx] : "?";
+}
+
+static void scanner_oracle_check(
+    const TSLanguage *language,
+    const bool *valid_symbols,
+    bool orig_found,
+    TSSymbol orig_symbol,
+    uint32_t orig_start_byte,
+    uint32_t orig_end_byte,
+    const char *orig_state,
+    uint32_t orig_state_len,
+    TSScannerOracleRescanFn rescan,
+    void *ctx
+) {
+    if (language != TS_LANG_UNMERGED()) return;
+
+    uint32_t n = EXTERNAL_TOKEN_COUNT;
+    bool probe[EXTERNAL_TOKEN_COUNT > 0 ? EXTERNAL_TOKEN_COUNT : 1];
+    TSSymbol psym = 0;
+    uint32_t pstart = 0, pend = 0, pslen = 0;
+    char pstate[TS_SERIALIZATION_BUFFER_SIZE];
+
+    // Broaden: when the original scan matched an external token, enabling all
+    // mergeable externals must return the exact same token, span, and state.
+    if (orig_found) {
+        bool changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            probe[i] = valid_symbols[i] || MERGEABLE_MASK[i];
+            if (probe[i] != valid_symbols[i]) changed = true;
+        }
+        if (changed) {
+            bool pfound = rescan(ctx, probe, &psym, &pstart, &pend, pstate, &pslen);
+            if (!oracle_result_eq(orig_found, orig_symbol, orig_start_byte, orig_end_byte, orig_state, orig_state_len,
+                                  pfound, psym, pstart, pend, pstate, pslen)) {
+                const char *culprit = "<combination>";
+                for (uint32_t i = 0; i < n; i++) {
+                    if (!valid_symbols[i] && MERGEABLE_MASK[i]) {
+                        memcpy(probe, valid_symbols, n * sizeof(bool));
+                        probe[i] = true;
+                        TSSymbol s2 = 0;
+                        uint32_t a2 = 0, b2 = 0, l2 = 0;
+                        char st2[TS_SERIALIZATION_BUFFER_SIZE];
+                        bool f2 = rescan(ctx, probe, &s2, &a2, &b2, st2, &l2);
+                        if (!oracle_result_eq(orig_found, orig_symbol, orig_start_byte, orig_end_byte, orig_state,
+                                              orig_state_len, f2, s2, a2, b2, st2, l2)) {
+                            culprit = oracle_ext_name(i);
+                            pfound = f2; psym = s2; pstart = a2; pend = b2; pslen = l2;
+                            break;
+                        }
+                    }
+                }
+                fprintf(stderr,
+                        "mergeable_externals oracle (broaden): enabling `%s` changed scan result: "
+                        "expected `%s` [%u..%u] (state=%uB), got %s [%u..%u] (state=%uB)\n",
+                        culprit, oracle_ext_name(orig_symbol), orig_start_byte, orig_end_byte, orig_state_len,
+                        pfound ? oracle_ext_name(psym) : "<none>", pstart, pend, pslen);
+                assert(false);
+            }
+        }
+    }
+
+    // Narrow: when the original scan did not return a mergeable token, disabling
+    // all mergeable externals must produce the exact same result.
+    if (!orig_found || (orig_symbol < n && !MERGEABLE_MASK[orig_symbol])) {
+        bool changed = false;
+        for (uint32_t i = 0; i < n; i++) {
+            probe[i] = valid_symbols[i] && !MERGEABLE_MASK[i];
+            if (probe[i] != valid_symbols[i]) changed = true;
+        }
+        if (changed) {
+            bool pfound = rescan(ctx, probe, &psym, &pstart, &pend, pstate, &pslen);
+            if (!oracle_result_eq(orig_found, orig_symbol, orig_start_byte, orig_end_byte, orig_state, orig_state_len,
+                                  pfound, psym, pstart, pend, pstate, pslen)) {
+                const char *culprit = "<combination>";
+                for (uint32_t i = 0; i < n; i++) {
+                    if (valid_symbols[i] && MERGEABLE_MASK[i]) {
+                        memcpy(probe, valid_symbols, n * sizeof(bool));
+                        probe[i] = false;
+                        TSSymbol s2 = 0;
+                        uint32_t a2 = 0, b2 = 0, l2 = 0;
+                        char st2[TS_SERIALIZATION_BUFFER_SIZE];
+                        bool f2 = rescan(ctx, probe, &s2, &a2, &b2, st2, &l2);
+                        if (!oracle_result_eq(orig_found, orig_symbol, orig_start_byte, orig_end_byte, orig_state,
+                                              orig_state_len, f2, s2, a2, b2, st2, l2)) {
+                            culprit = oracle_ext_name(i);
+                            pfound = f2; psym = s2; pstart = a2; pend = b2; pslen = l2;
+                            break;
+                        }
+                    }
+                }
+                fprintf(stderr,
+                        "mergeable_externals oracle (narrow): disabling `%s` changed scan result: "
+                        "expected %s [%u..%u] (state=%uB), got %s [%u..%u] (state=%uB)\n",
+                        culprit, orig_found ? oracle_ext_name(orig_symbol) : "<none>", orig_start_byte, orig_end_byte,
+                        orig_state_len, pfound ? oracle_ext_name(psym) : "<none>", pstart, pend, pslen);
+                assert(false);
+            }
+        }
+    }
+}
+#endif
+
 typedef struct {
     uint32_t start_byte;
     uint32_t end_byte;
@@ -410,6 +553,14 @@ static void fuzz_incremental_edit(
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, const size_t len) {
     if (len > UINT32_MAX) return 0;
+
+#ifdef TS_LANG_UNMERGED
+    static bool oracle_initialized = false;
+    if (!oracle_initialized) {
+        if (ts_set_scanner_oracle) ts_set_scanner_oracle(scanner_oracle_check);
+        oracle_initialized = true;
+    }
+#endif
 
     // Create a parser.
     TSParser *parser = ts_parser_new();

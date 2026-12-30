@@ -41,17 +41,23 @@ $(FUZZER_DIR)/unmerged/parser.c: $(LANG_DIR)/src/grammar.json
 $(FUZZER_DIR)/unmerged/parser.o: $(FUZZER_DIR)/unmerged/parser.c
 	clang -std=c11 -I$(@D) -D$(LANGUAGE)=$(LANGUAGE)_unmerged $(CFLAGS) $(SAN_FLAGS) -c "$<" -o "$@"
 
+$(FUZZER_DIR)/unmerged/mergeable_mask.h: $(LANG_DIR)/src/grammar.json mergeable.jq
+	@mkdir -p $(@D)
+	jq -rf mergeable.jq "$<" > $@
+
 FUZZER_DEPS = fuzzer.c $(LANG_DIR)/src/parser.c $(wildcard $(LANG_DIR)/src/scanner.c)
+FUZZER_HDRS =
 FUZZER_DEFS = -DTS_LANG=$(LANGUAGE)
 
 ifeq ($(HAS_MERGEABLE),true)
   FUZZER_DEPS += $(FUZZER_DIR)/unmerged/parser.o
-  FUZZER_DEFS += -DTS_LANG_UNMERGED=$(LANGUAGE)_unmerged
+  FUZZER_HDRS += $(FUZZER_DIR)/unmerged/mergeable_mask.h
+  FUZZER_DEFS += -DTS_LANG_UNMERGED=$(LANGUAGE)_unmerged -I$(FUZZER_DIR)/unmerged
 endif
 
-$(FUZZER_DIR)/fuzzer: $(FUZZER_DEPS)
+$(FUZZER_DIR)/fuzzer: $(FUZZER_DEPS) $(FUZZER_HDRS)
 	@mkdir -p $(@D)
-	clang -std=c11 -I$(LANG_DIR)/src $(FUZZER_DEFS) $(CFLAGS) -fsanitize=fuzzer $(SAN_FLAGS) $(PKG_CFLAGS) $^ $(PKG_LDLIBS) $(LDLIBS) -o $@
+	clang -std=c11 -I$(LANG_DIR)/src $(FUZZER_DEFS) $(CFLAGS) -fsanitize=fuzzer $(SAN_FLAGS) $(PKG_CFLAGS) $(FUZZER_DEPS) $(PKG_LDLIBS) $(LDLIBS) -o $@
 
 .PHONY: fuzz clean
 clean:

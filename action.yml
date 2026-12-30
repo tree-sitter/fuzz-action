@@ -26,10 +26,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Install tree-sitter
-      uses: tree-sitter/setup-action/lib@v2
-      with:
-        tree-sitter-ref: ${{inputs.tree-sitter-version}}
     - name: Check for mergeable_externals
       id: check-mergeable
       shell: bash
@@ -42,6 +38,11 @@ runs:
         fi
       env:
         LANG_DIR: ${{inputs.directory}}
+    - name: Install tree-sitter
+      uses: tree-sitter/setup-action/lib@v2
+      with:
+        tree-sitter-ref: ${{inputs.tree-sitter-version}}
+        cflags: ${{steps.check-mergeable.outputs.has-mergeable == 'true' && '-DTREE_SITTER_SCANNER_ORACLE' || ''}}
     - name: Install tree-sitter CLI
       if: steps.check-mergeable.outputs.has-mergeable == 'true'
       uses: tree-sitter/setup-action/cli@v2
