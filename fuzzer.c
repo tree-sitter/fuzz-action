@@ -9,11 +9,15 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <tree_sitter/api.h>
 
 const TSLanguage *TS_LANG(void);
+#ifdef TS_LANG_UNMERGED
+const TSLanguage *TS_LANG_UNMERGED(void);
+#endif
 
 typedef struct {
     uint32_t start_byte;
@@ -240,10 +244,99 @@ static void validate_tree(const TSTree *tree, size_t len) {
     check_byte_lookup(root, root_end);
 }
 
-static void fuzz_incremental_edit(TSParser *parser, TSTree *tree, const uint8_t *data, size_t len) {
-    if (len == 0) {
-        return;
+#ifdef TS_LANG_UNMERGED
+static void report_tree_divergence(const char *reason, TSNode root_m, TSNode root_u) {
+    char *sexp_m = ts_node_string(root_m);
+    char *sexp_u = ts_node_string(root_u);
+    fprintf(stderr, "mergeable_externals divergence: %s\n  merged:   %s\n  unmerged: %s\n", reason,
+            sexp_m ? sexp_m : "<null>", sexp_u ? sexp_u : "<null>");
+    free(sexp_m);
+    free(sexp_u);
+}
+
+static void compare_trees(const TSTree *merged, const TSTree *unmerged) {
+    TSNode root_m = ts_tree_root_node(merged);
+    TSNode root_u = ts_tree_root_node(unmerged);
+
+    bool err_m = ts_node_has_error(root_m);
+    bool err_u = ts_node_has_error(root_u);
+    if (err_m != err_u) {
+        report_tree_divergence(err_m ? "merged tree has error but unmerged tree does not"
+                                     : "unmerged tree has error but merged tree does not",
+                               root_m, root_u);
+        assert(err_m == err_u);
     }
+
+    // Both trees contain syntax errors. state merging may legitimately perform extra
+    // reductions before error recovery, so don't compare error-recovery subtrees.
+    if (err_m) return;
+
+    TSTreeCursor cur_m = ts_tree_cursor_new(root_m);
+    TSTreeCursor cur_u = ts_tree_cursor_new(root_u);
+    bool done = false;
+
+    while (!done) {
+        TSNode nm = ts_tree_cursor_current_node(&cur_m);
+        TSNode nu = ts_tree_cursor_current_node(&cur_u);
+
+        const char *type_m = ts_node_type(nm);
+        const char *type_u = ts_node_type(nu);
+        const char *field_m = ts_tree_cursor_current_field_name(&cur_m);
+        const char *field_u = ts_tree_cursor_current_field_name(&cur_u);
+
+        bool fields_eq = (field_m == NULL && field_u == NULL) ||
+                         (field_m != NULL && field_u != NULL && strcmp(field_m, field_u) == 0);
+        bool same = strcmp(type_m, type_u) == 0 && ts_node_is_named(nm) == ts_node_is_named(nu) &&
+                    ts_node_is_extra(nm) == ts_node_is_extra(nu) && ts_node_start_byte(nm) == ts_node_start_byte(nu) &&
+                    ts_node_end_byte(nm) == ts_node_end_byte(nu) &&
+                    point_eq(ts_node_start_point(nm), ts_node_start_point(nu)) &&
+                    point_eq(ts_node_end_point(nm), ts_node_end_point(nu)) && fields_eq &&
+                    ts_node_child_count(nm) == ts_node_child_count(nu);
+        if (!same) {
+            report_tree_divergence("CST mismatch on error-free parse", root_m, root_u);
+            assert(same);
+        }
+
+        bool child_m = ts_tree_cursor_goto_first_child(&cur_m);
+        bool child_u = ts_tree_cursor_goto_first_child(&cur_u);
+        assert(child_m == child_u);
+        if (child_m) continue;
+
+        for (;;) {
+            bool sib_m = ts_tree_cursor_goto_next_sibling(&cur_m);
+            bool sib_u = ts_tree_cursor_goto_next_sibling(&cur_u);
+            assert(sib_m == sib_u);
+
+            if (sib_m) break;
+
+            bool par_m = ts_tree_cursor_goto_parent(&cur_m);
+            bool par_u = ts_tree_cursor_goto_parent(&cur_u);
+            assert(par_m == par_u);
+            if (!par_m) {
+                done = true;
+                break;
+            }
+        }
+    }
+
+    ts_tree_cursor_delete(&cur_m);
+    ts_tree_cursor_delete(&cur_u);
+}
+#endif
+
+// clang-format off
+static void fuzz_incremental_edit(
+    TSParser *parser,
+    TSTree *tree,
+#ifdef TS_LANG_UNMERGED
+    TSParser *unmerged_parser,
+    TSTree *unmerged_tree,
+#endif
+    const uint8_t *data,
+    size_t len
+) {
+    // clang-format on
+    if (len == 0) return;
 
     uint64_t rng = hash_bytes(data, len);
     unsigned mode = (unsigned)(next_u64(&rng) % 3); // 0 = delete, 1 = insert, 2 = replace
@@ -300,6 +393,17 @@ static void fuzz_incremental_edit(TSParser *parser, TSTree *tree, const uint8_t 
     validate_tree(new_tree, new_len);
     validate_changed_ranges(tree, new_tree, new_len);
 
+#ifdef TS_LANG_UNMERGED
+    ts_tree_edit(unmerged_tree, &edit);
+    TSTree *new_unmerged_tree =
+        ts_parser_parse_string(unmerged_parser, unmerged_tree, (const char *)edited, (uint32_t)new_len);
+    assert(new_unmerged_tree != NULL);
+
+    validate_tree(new_unmerged_tree, new_len);
+    compare_trees(new_tree, new_unmerged_tree);
+    ts_tree_delete(new_unmerged_tree);
+#endif
+
     ts_tree_delete(new_tree);
     free(edited);
 }
@@ -320,7 +424,25 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, const size_t len) {
     assert(tree != NULL);
 
     validate_tree(tree, len);
+#ifdef TS_LANG_UNMERGED
+    TSParser *unmerged_parser = ts_parser_new();
+    assert(unmerged_parser != NULL);
+    bool unmerged_set = ts_parser_set_language(unmerged_parser, TS_LANG_UNMERGED());
+    assert(unmerged_set);
+
+    TSTree *unmerged_tree = ts_parser_parse_string(unmerged_parser, NULL, (const char *)data, (uint32_t)len);
+    assert(unmerged_tree != NULL);
+
+    validate_tree(unmerged_tree, len);
+
+    compare_trees(tree, unmerged_tree);
+    fuzz_incremental_edit(parser, tree, unmerged_parser, unmerged_tree, data, len);
+
+    ts_tree_delete(unmerged_tree);
+    ts_parser_delete(unmerged_parser);
+#else
     fuzz_incremental_edit(parser, tree, data, len);
+#endif
 
     // Free all of the heap-allocated memory.
     ts_tree_delete(tree);

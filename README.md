@@ -56,6 +56,7 @@ jobs:
 - `jq`
 - `llvm`
 - `tree-sitter` library
+- `tree-sitter-cli` when fuzzing a grammar with `mergeable_externals`
 
 ### Usage
 

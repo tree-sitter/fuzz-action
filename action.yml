@@ -30,6 +30,23 @@ runs:
       uses: tree-sitter/setup-action/lib@v2
       with:
         tree-sitter-ref: ${{inputs.tree-sitter-version}}
+    - name: Check for mergeable_externals
+      id: check-mergeable
+      shell: bash
+      run: |-
+        lang_dir="$GITHUB_WORKSPACE${LANG_DIR:+/}$LANG_DIR"
+        if jq -e '(.mergeable_externals // []) | length > 0' "$lang_dir/src/grammar.json" >/dev/null 2>&1; then
+          echo "has-mergeable=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "has-mergeable=false" >> "$GITHUB_OUTPUT"
+        fi
+      env:
+        LANG_DIR: ${{inputs.directory}}
+    - name: Install tree-sitter CLI
+      if: steps.check-mergeable.outputs.has-mergeable == 'true'
+      uses: tree-sitter/setup-action/cli@v2
+      with:
+        tree-sitter-ref: ${{inputs.tree-sitter-version}}
     - name: Run the fuzzer
       id: fuzz
       working-directory: ${{github.action_path}}
